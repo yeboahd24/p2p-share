@@ -1,0 +1,36 @@
+version: '3.8'
+
+services:
+  peer1:
+    build: .
+    ports:
+      - "8080:8080"
+    networks:
+      - p2p-network
+    container_name: p2p-peer1
+    environment:
+      - NODE_NAME=peer1
+
+  peer2:
+    build: .
+    ports:
+      - "8081:8080"
+    networks:
+      - p2p-network
+    container_name: p2p-peer2
+    environment:
+      - NODE_NAME=peer2
+
+  peer3:
+    build: .
+    ports:
+      - "8082:8080"
+    networks:
+      - p2p-network
+    container_name: p2p-peer3
+    environment:
+      - NODE_NAME=peer3
+
+networks:
+  p2p-network:
+    driver: bridge
