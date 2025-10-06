@@ -150,6 +150,7 @@ func (s *Server) sendFile(c *gin.Context) {
 	
 	// Add to available files list
 	s.availableFiles = append(s.availableFiles, header.Filename)
+	s.node.AddAvailableFile(header.Filename)
 	
 	// Share with all connected peers
 	peers := s.node.GetPeers()

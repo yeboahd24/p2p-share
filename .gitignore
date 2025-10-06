@@ -36,6 +36,7 @@ Thumbs.db
 received_*
 *.log
 reddit.md
+downloads/
 
 # Docker
 .dockerignore

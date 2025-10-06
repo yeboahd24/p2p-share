@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/libp2p/go-libp2p"
@@ -17,18 +18,20 @@ import (
 const ProtocolID = protocol.ID("/file-share/1.0.0")
 
 type Node struct {
-	Host        host.Host
-	mdnsService mdns.Service
-	peers       map[string]peer.AddrInfo
-	peersMutex  sync.RWMutex
-	callbacks   NodeCallbacks
+	Host           host.Host
+	mdnsService    mdns.Service
+	peers          map[string]peer.AddrInfo
+	peersMutex     sync.RWMutex
+	availableFiles map[string]bool
+	filesMutex     sync.RWMutex
+	callbacks      NodeCallbacks
 }
 
 type NodeCallbacks struct {
-	OnPeerFound      func(peer.AddrInfo)
-	OnFileReceived   func(filename string, success bool)
-	OnFileSent       func(filename string, success bool)
-	OnFileRequested  func(filename string)
+	OnPeerFound     func(peer.AddrInfo)
+	OnFileReceived  func(filename string, success bool)
+	OnFileSent      func(filename string, success bool)
+	OnFileRequested func(filename string)
 }
 
 type discoveryNotifee struct {
@@ -40,15 +43,15 @@ func (n *discoveryNotifee) HandlePeerFound(pi peer.AddrInfo) {
 	if pi.ID == n.node.Host.ID() {
 		return
 	}
-	
+
 	n.node.peersMutex.Lock()
 	n.node.peers[pi.ID.String()] = pi
 	n.node.peersMutex.Unlock()
-	
+
 	if n.node.callbacks.OnPeerFound != nil {
 		n.node.callbacks.OnPeerFound(pi)
 	}
-	
+
 	// Auto-connect to discovered peer
 	if err := n.node.Host.Connect(context.Background(), pi); err == nil {
 		// Automatically request available files
@@ -65,9 +68,10 @@ func NewNode(callbacks NodeCallbacks) (*Node, error) {
 	}
 
 	node := &Node{
-		Host:      h,
-		peers:     make(map[string]peer.AddrInfo),
-		callbacks: callbacks,
+		Host:           h,
+		peers:          make(map[string]peer.AddrInfo),
+		availableFiles: make(map[string]bool),
+		callbacks:      callbacks,
 	}
 
 	// Set up stream handler
@@ -85,7 +89,7 @@ func NewNode(callbacks NodeCallbacks) (*Node, error) {
 
 func (n *Node) handleIncomingStream(s network.Stream) {
 	defer s.Close()
-	
+
 	// Read filename from stream
 	filenameBuf := make([]byte, 256)
 	bytesRead, err := s.Read(filenameBuf)
@@ -93,11 +97,11 @@ func (n *Node) handleIncomingStream(s network.Stream) {
 		return
 	}
 	filename := string(filenameBuf[:bytesRead])
-	
+
 	if n.callbacks.OnFileRequested != nil {
 		n.callbacks.OnFileRequested(filename)
 	}
-	
+
 	// Send the requested file
 	n.SendFile(filename, s)
 }
@@ -114,21 +118,64 @@ func (n *Node) SendFile(filename string, s network.Stream) error {
 
 	_, err = io.Copy(s, file)
 	success := err == nil
-	
+
 	if n.callbacks.OnFileSent != nil {
 		n.callbacks.OnFileSent(filename, success)
 	}
-	
+
 	return err
 }
 
 func (n *Node) SetAvailableFiles(files []string) {
-	// This would be called by the API layer to set available files
+	n.filesMutex.Lock()
+	defer n.filesMutex.Unlock()
+
+	// Clear existing files
+	n.availableFiles = make(map[string]bool)
+
+	// Add new files
+	for _, file := range files {
+		n.availableFiles[file] = true
+	}
+}
+
+func (n *Node) AddAvailableFile(filename string) {
+	n.filesMutex.Lock()
+	defer n.filesMutex.Unlock()
+	n.availableFiles[filename] = true
+}
+
+func (n *Node) GetAvailableFiles() []string {
+	n.filesMutex.RLock()
+	defer n.filesMutex.RUnlock()
+
+	files := make([]string, 0, len(n.availableFiles))
+	for file := range n.availableFiles {
+		files = append(files, file)
+	}
+	return files
 }
 
 func (n *Node) RequestAllFiles(peerID string) error {
-	// For now, we'll let the API layer handle file sharing
-	// when files are uploaded
+	// Request file list from peer first
+	pid, err := peer.Decode(peerID)
+	if err != nil {
+		return err
+	}
+
+	s, err := n.Host.NewStream(context.Background(), pid, protocol.ID("/file-list/1.0.0"))
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	// For now, request known files - in production this would
+	// involve a proper file discovery protocol
+	files := n.GetAvailableFiles()
+	for _, filename := range files {
+		go n.RequestFile(peerID, filename)
+	}
+
 	return nil
 }
 
@@ -147,7 +194,18 @@ func (n *Node) RequestFile(peerID, filename string) error {
 	// Send filename request
 	s.Write([]byte(filename))
 
-	out, err := os.Create("received_" + filename)
+	// Create downloads directory if it doesn't exist
+	downloadsDir := "downloads"
+	if err := os.MkdirAll(downloadsDir, 0755); err != nil {
+		if n.callbacks.OnFileReceived != nil {
+			n.callbacks.OnFileReceived(filename, false)
+		}
+		return err
+	}
+
+	// Create file in downloads directory
+	filePath := filepath.Join(downloadsDir, filename)
+	out, err := os.Create(filePath)
 	if err != nil {
 		if n.callbacks.OnFileReceived != nil {
 			n.callbacks.OnFileReceived(filename, false)
@@ -158,11 +216,11 @@ func (n *Node) RequestFile(peerID, filename string) error {
 
 	_, err = io.Copy(out, s)
 	success := err == nil
-	
+
 	if n.callbacks.OnFileReceived != nil {
 		n.callbacks.OnFileReceived(filename, success)
 	}
-	
+
 	return err
 }
 
@@ -178,7 +236,7 @@ func (n *Node) ConnectToPeer(multiaddr string) error {
 func (n *Node) GetPeers() map[string]peer.AddrInfo {
 	n.peersMutex.RLock()
 	defer n.peersMutex.RUnlock()
-	
+
 	peers := make(map[string]peer.AddrInfo)
 	for k, v := range n.peers {
 		peers[k] = v
@@ -200,3 +258,4 @@ func (n *Node) Close() error {
 	}
 	return n.Host.Close()
 }
+
